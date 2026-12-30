@@ -197,6 +197,7 @@ class ScopeForkVLM:
             getattr(getattr(self.processor, "image_processor", None), "merge_size", 2)
         )
         self.image_token_id = self._resolve_image_token_id()
+        self.vision_end_token_id = self._resolve_optional_token_id("<|vision_end|>")
         self.yes_ids = self._resolve_single_token_ids(yes_candidates)
         self.no_ids = self._resolve_single_token_ids(no_candidates)
         if not self.yes_ids or not self.no_ids:
@@ -204,6 +205,13 @@ class ScopeForkVLM:
                 f"Failed to resolve Yes/No single-token IDs: yes={self.yes_ids}, no={self.no_ids}"
             )
         self.forward_count = 0
+
+    def _resolve_optional_token_id(self, tok: str) -> Optional[int]:
+        tk = self.processor.tokenizer
+        tid = tk.convert_tokens_to_ids(tok)
+        if isinstance(tid, int) and tid >= 0 and tid != tk.unk_token_id:
+            return int(tid)
+        return None
 
     def _resolve_image_token_id(self) -> int:
         cfg = getattr(self.model, "config", None)
@@ -254,12 +262,23 @@ class ScopeForkVLM:
 
         ids_list = inputs["input_ids"][0].tolist()
         img_spans = find_contiguous_spans(ids_list, self.image_token_id)
-        last_img_end = img_spans[-1][1] if img_spans else 0
+        block_ends: List[int] = []
+        for _, end in img_spans:
+            be = end
+            if (
+                self.vision_end_token_id is not None
+                and be < len(ids_list)
+                and int(ids_list[be]) == self.vision_end_token_id
+            ):
+                be += 1
+            block_ends.append(be)
+        last_img_end = block_ends[-1] if block_ends else 0
         post_img = list(range(last_img_end, len(ids_list)))
         layout = ViewTokenLayout(
             seq_len=len(ids_list),
             image_spans=img_spans,
             post_image_tokens=post_img,
+            image_block_ends=block_ends,
         )
 
         grids: List[Tuple[int, int]] = []
@@ -373,22 +392,28 @@ class ScopeForkVLM:
         }
 
     def _compute_position_ids(self, inputs: Dict[str, torch.Tensor]) -> torch.Tensor:
-        """Obtain explicit 2D or 3D M-RoPE `position_ids` across Qwen2.5-VL / Qwen3-VL / generic."""
+        """Obtain exact 2D or 3D M-RoPE `position_ids` (passes `mm_token_type_ids` on Qwen3-VL)."""
+        import inspect
+
         seq_len = inputs["input_ids"].shape[1]
         bsz = inputs["input_ids"].shape[0]
         device = inputs["input_ids"].device
         core = getattr(self.model, "model", self.model)
         if hasattr(core, "get_rope_index"):
-            try:
-                pos, _ = core.get_rope_index(
-                    inputs["input_ids"],
-                    image_grid_thw=inputs.get("image_grid_thw"),
-                    video_grid_thw=inputs.get("video_grid_thw"),
-                    attention_mask=inputs.get("attention_mask"),
-                )
-                return pos.to(device)
-            except Exception:
-                pass
+            sig = inspect.signature(core.get_rope_index)
+            kwargs: Dict[str, Any] = {
+                "input_ids": inputs["input_ids"],
+                "image_grid_thw": inputs.get("image_grid_thw"),
+                "video_grid_thw": inputs.get("video_grid_thw"),
+                "attention_mask": inputs.get("attention_mask"),
+            }
+            if "mm_token_type_ids" in sig.parameters:
+                mm = inputs.get("mm_token_type_ids")
+                if mm is None:
+                    mm = (inputs["input_ids"] == self.image_token_id).to(dtype=torch.int32)
+                kwargs["mm_token_type_ids"] = mm
+            pos, _ = core.get_rope_index(**kwargs)
+            return pos.to(device)
         return torch.arange(seq_len, dtype=torch.long, device=device).unsqueeze(0).expand(bsz, -1)
 
     @torch.no_grad()
@@ -415,15 +440,15 @@ class ScopeForkVLM:
         in_u, lay_u, _ = self.build_inputs(parts_u, add_generation_prompt=True)
         in_d, lay_d, _ = self.build_inputs(parts_d, add_generation_prompt=True)
 
-        prefix_end = lay_u.crop_span[1]
-        assert lay_d.crop_span == lay_u.crop_span, (
-            f"Prefix [S, C] mismatch between U and dual: {lay_u.crop_span} vs {lay_d.crop_span}"
+        prefix_end = lay_u.block_end(0)
+        assert lay_d.block_end(0) == prefix_end, (
+            f"Prefix [S, C, vision_end] mismatch between U and dual: {lay_u.block_end(0)} vs {lay_d.block_end(0)}"
         )
         assert torch.equal(
             in_u["input_ids"][0, :prefix_end], in_d["input_ids"][0, :prefix_end]
-        ), "Prefix token IDs [S, C] differ between fork branches!"
+        ), "Prefix token IDs [S, C, vision_end] differ between fork branches!"
 
-        # Build shared prefix inputs for `[S, C]`
+        # Build shared prefix inputs for `[S, C, <|vision_end|>]`
         pos_u_full = self._compute_position_ids(in_u)
         pos_d_full = self._compute_position_ids(in_d)
         prefix_ids = in_u["input_ids"][:, :prefix_end]
@@ -437,6 +462,8 @@ class ScopeForkVLM:
             "pixel_values": in_u["pixel_values"][: self._crop_patch_count(in_u)],
             "use_cache": True,
         }
+        if "mm_token_type_ids" in in_u and in_u["mm_token_type_ids"] is not None:
+            prefix_kwargs["mm_token_type_ids"] = in_u["mm_token_type_ids"][:, :prefix_end]
         if "image_grid_thw" in in_u and in_u["image_grid_thw"] is not None:
             prefix_kwargs["image_grid_thw"] = in_u["image_grid_thw"][:1]
 
@@ -453,19 +480,22 @@ class ScopeForkVLM:
         u_ids = in_u["input_ids"][:, prefix_end:]
         u_pos = pos_u_full[:, :, prefix_end:] if pos_u_full.ndim == 3 else pos_u_full[:, prefix_end:]
         u_cache_pos = torch.arange(prefix_end, in_u["input_ids"].shape[1], device=u_ids.device)
+        u_kwargs: Dict[str, Any] = {
+            "input_ids": u_ids,
+            "attention_mask": torch.ones_like(in_u["input_ids"]),
+            "position_ids": u_pos,
+            "cache_position": u_cache_pos,
+            "past_key_values": pkv_u,
+            "use_cache": False,
+        }
+        if "mm_token_type_ids" in in_u and in_u["mm_token_type_ids"] is not None:
+            u_kwargs["mm_token_type_ids"] = in_u["mm_token_type_ids"][:, prefix_end:]
         self.forward_count += 1
-        out_u = self.model(
-            input_ids=u_ids,
-            attention_mask=torch.ones_like(in_u["input_ids"]),
-            position_ids=u_pos,
-            cache_position=u_cache_pos,
-            past_key_values=pkv_u,
-            use_cache=False,
-        )
+        out_u = self.model(**u_kwargs)
         m_cU, p_cU, yn_u = self.yes_no_margin_from_logits(out_u.logits[0, -1].float())
         del pkv_u, out_u
 
-        # Branch 2: {G, R} continuing from cached [S, C]
+        # Branch 2: {G, R} continuing from cached [S, C, <|vision_end|>]
         d_ids = in_d["input_ids"][:, prefix_end:]
         d_pos = pos_d_full[:, :, prefix_end:] if pos_d_full.ndim == 3 else pos_d_full[:, prefix_end:]
         d_cache_pos = torch.arange(prefix_end, in_d["input_ids"].shape[1], device=d_ids.device)
@@ -477,6 +507,8 @@ class ScopeForkVLM:
             "past_key_values": pkv_d,
             "use_cache": False,
         }
+        if "mm_token_type_ids" in in_d and in_d["mm_token_type_ids"] is not None:
+            d_kwargs["mm_token_type_ids"] = in_d["mm_token_type_ids"][:, prefix_end:]
         if "pixel_values" in in_d and in_d["pixel_values"] is not None:
             crop_patches = self._crop_patch_count(in_d)
             d_kwargs["pixel_values"] = in_d["pixel_values"][crop_patches:]
@@ -518,7 +550,13 @@ class ScopeForkVLM:
         captured: Dict[str, Any] = {}
 
         def _cap_hook(module: torch.nn.Module, args: Tuple[Any, ...], output: Any):
-            if isinstance(output, tuple):
+            # transformers 5.x Qwen3VLVisionModel -> BaseModelOutputWithDeepstackFeatures
+            if hasattr(output, "pooler_output") and torch.is_tensor(output.pooler_output):
+                captured["main"] = output.pooler_output.detach().clone()
+                ds_feats = getattr(output, "deepstack_features", None)
+                if isinstance(ds_feats, (list, tuple)):
+                    captured["deepstack"] = [x.detach().clone() for x in ds_feats if torch.is_tensor(x)]
+            elif isinstance(output, tuple):
                 captured["main"] = output[0].detach().clone()
                 if len(output) > 1 and isinstance(output[1], (list, tuple)):
                     captured["deepstack"] = [x.detach().clone() for x in output[1] if torch.is_tensor(x)]
@@ -533,7 +571,7 @@ class ScopeForkVLM:
             h.remove()
 
         if "main" not in captured:
-            raise RuntimeError(f"Vision hook captured no output on {self.model_id}")
+            raise RuntimeError(f"Vision hook captured no output on {self.model_id} (check ModelOutput fields).")
         return captured["main"], captured.get("deepstack"), inputs, layout, grids
 
     @torch.no_grad()
@@ -553,13 +591,22 @@ class ScopeForkVLM:
         spliced_main = _replace_tensor_rows(main_b, target_rows, main_a)
         deepstack_spliced = False
         spliced_ds: Optional[List[torch.Tensor]] = None
-        if ds_a is not None and ds_b is not None and len(ds_a) == len(ds_b):
+        if ds_a is not None and ds_b is not None and len(ds_a) == len(ds_b) and len(ds_a) > 0:
             spliced_ds = [_replace_tensor_rows(b_t, target_rows, a_t) for a_t, b_t in zip(ds_a, ds_b)]
             deepstack_spliced = True
 
         vis_mod = get_vision_module(self.model)
 
         def _splice_hook(module: torch.nn.Module, args: Tuple[Any, ...], output: Any):
+            if hasattr(output, "pooler_output") and torch.is_tensor(output.pooler_output):
+                new_out = copy.copy(output)
+                new_out.pooler_output = spliced_main.to(output.pooler_output.device, output.pooler_output.dtype)
+                if deepstack_spliced and spliced_ds is not None and hasattr(output, "deepstack_features"):
+                    orig_ds = output.deepstack_features
+                    new_out.deepstack_features = [
+                        s_t.to(o_t.device, o_t.dtype) for s_t, o_t in zip(spliced_ds, orig_ds)
+                    ]
+                return new_out
             if isinstance(output, tuple):
                 if deepstack_spliced and spliced_ds is not None and len(output) > 1:
                     return (spliced_main.to(output[0].device, output[0].dtype), spliced_ds) + output[2:]

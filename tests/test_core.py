@@ -154,25 +154,30 @@ class TestGeometryAndBlurControls(unittest.TestCase):
 class TestAttentionMasksAndEquivalence(unittest.TestCase):
     def test_block_all_matches_crop_R_in_numpy_attention(self) -> None:
         rng = np.random.default_rng(42)
-        # Dual sequence: [S(2), C(4), G_hdr(2), G(6), R(3)] -> len=17
-        # Crop sequence: [S(2), C(4), R(3)] -> len=9
-        lay_dual = ViewTokenLayout(seq_len=17, image_spans=[(2, 6), (8, 14)], post_image_tokens=[14, 15, 16])
+        # Dual sequence: [S(2), C(4), v_end(1), G_hdr(2), G(6), v_end(1), R(3)] -> len=19
+        # Crop sequence: [S(2), C(4), v_end(1), R(3)] -> len=10
+        lay_dual = ViewTokenLayout(
+            seq_len=19,
+            image_spans=[(2, 6), (9, 15)],
+            post_image_tokens=[16, 17, 18],
+            image_block_ends=[7, 16],
+        )
         sched = build_block_all_exact_crop_R_schedule(num_layers=4, layout=lay_dual)
         self.assertEqual(sorted(sched.keys()), [0, 1, 2, 3])
 
-        q = rng.normal(size=(1, 2, 17, 8)).astype(np.float32)
-        k = rng.normal(size=(1, 2, 17, 8)).astype(np.float32)
-        v = rng.normal(size=(1, 2, 17, 8)).astype(np.float32)
+        q = rng.normal(size=(1, 2, 19, 8)).astype(np.float32)
+        k = rng.normal(size=(1, 2, 19, 8)).astype(np.float32)
+        v = rng.normal(size=(1, 2, 19, 8)).astype(np.float32)
 
-        # Compact crop_R tensors skip indices 6..13
-        keep = [0, 1, 2, 3, 4, 5, 14, 15, 16]
+        # Compact crop_R tensors keep C's v_end (idx 6) and skip indices 7..15
+        keep = [0, 1, 2, 3, 4, 5, 6, 16, 17, 18]
         out_crop, _ = numpy_causal_attention_ref(q[:, :, keep], k[:, :, keep], v[:, :, keep], bias_2d=None)
         out_dual_masked, probs_dual = numpy_causal_attention_ref(q, k, v, bias_2d=sched[0])
 
         # Post-image token outputs MUST match crop_R identically!
-        np.testing.assert_allclose(out_dual_masked[:, :, 14:17], out_crop[:, :, 6:9], atol=1e-5)
-        # Zero attention weight from T to [G_hdr, G]
-        self.assertAlmostEqual(float(probs_dual[:, :, 14:17, 6:14].sum()), 0.0, places=6)
+        np.testing.assert_allclose(out_dual_masked[:, :, 16:19], out_crop[:, :, 7:10], atol=1e-5)
+        # Zero attention weight from T to [G_hdr, G, G_v_end]
+        self.assertAlmostEqual(float(probs_dual[:, :, 16:19, 7:16].sum()), 0.0, places=6)
         self.assertTrue(np.isfinite(out_dual_masked).all())
 
     def test_lwrs_window_and_soft_beta(self) -> None:

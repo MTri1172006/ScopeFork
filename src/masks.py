@@ -13,8 +13,14 @@ class ViewTokenLayout:
     """Exact token index ranges inside a tokenized sequence."""
 
     seq_len: int
-    image_spans: List[Tuple[int, int]]  # list of (start, end_excl) for each image in order
-    post_image_tokens: List[int]        # T: all tokens after the last image block
+    image_spans: List[Tuple[int, int]]          # (start, end_excl) of <|image_pad|> tokens per view
+    post_image_tokens: List[int]                # T: all tokens strictly after the last image block
+    image_block_ends: Optional[List[int]] = None  # end_excl including trailing <|vision_end|> if present
+
+    def block_end(self, view_idx: int) -> int:
+        if self.image_block_ends and view_idx < len(self.image_block_ends):
+            return self.image_block_ends[view_idx]
+        return self.image_spans[view_idx][1]
 
     @property
     def crop_span(self) -> Tuple[int, int]:
@@ -173,15 +179,16 @@ def build_block_all_exact_crop_R_schedule(
     layout: ViewTokenLayout,
     dtype: np.dtype = np.float32,
 ) -> Dict[int, np.ndarray]:
-    """Exact `crop_R` equivalence schedule on `[S, C, (G_header, G), R]`.
+    """Exact `crop_R` equivalence schedule on `[S, C, <|vision_end|>, (G_header, G, <|vision_end|>), R]`.
 
-    Blocks every token strictly between `crop_span.end` and `global_span.end` (both the text
-    header 'Full image (red box...)' AND all global visual tokens G) from being attended by T.
-    Combined with explicit `crop_R` `position_ids` for T, logits must match `crop_R`!
+    Blocks every token strictly between `block_end(0)` and `block_end(1)` (keeping C's closing
+    `<|vision_end|>`, blocking G's header, G's visual tokens, and G's closing `<|vision_end|>`)
+    from being attended by T. Combined with exact copied `crop_R` M-RoPE `position_ids` for T,
+    logits match `crop_R`.
     """
-    _, c_end = layout.crop_span
-    _, g_end = layout.global_span
-    blocked = list(range(c_end, g_end))
+    c_block_end = layout.block_end(0)
+    g_block_end = layout.block_end(1)
+    blocked = list(range(c_block_end, g_block_end))
     return build_block_span_schedule(
         num_layers=num_layers,
         seq_len=layout.seq_len,
