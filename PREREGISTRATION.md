@@ -31,4 +31,6 @@ Time one batch before scaling any gate; `G3` is the gate most likely to exceed 1
 
 ## 3. Deviations Log
 
-*(Append any hardware/IO/parser deviations here with timestamp, commit SHA, and confirmation of zero prompt/threshold/metric changes.)*
+1. **2026-12-30 (`INVALID_BBOX_BUG` — commit `fc5a032` outputs quarantined):** During Round 3 cross-check, Claude identified that `src/datasets.py` parsed `jxu124/refcoco` bboxes as `[x, y, w, h]` instead of `[x1, y1, x2, y2]` (`xyxy`), inflating positive boxes and corrupting crops, red boxes, GT blur, and negative filtering. All `fc5a032` outputs (`g0_summary.json`, `g1_summary.json`, `phase2a_summary.json`) are quarantined under `results/invalid_fc5a032/` and **excluded from all claims**. Secondary hygiene fixes applied simultaneously: (a) enforce expanded-crop disjointness for `N_u` (no GT or same-category intersection) and `CTX_neg` (no GT intersection); (b) fix `extract_unary_query` edge cases and skip Branch 1 (`s = m_d`) when no clean head noun remains; (c) switch canonical dual reference to `dual_GF` (`[S, G, C, R]`) matching HARI-AAG; (d) add paired continuous shift `m_dist − m_gt` alongside matched-TPR `Δ`.
+
+*(Append any further hardware/IO/parser deviations here with timestamp, commit SHA, and confirmation of zero prompt/threshold/metric changes.)*

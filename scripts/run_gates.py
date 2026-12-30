@@ -31,6 +31,7 @@ from src.utils import (
     append_jsonl,
     cluster_delta_bootstrap_ci,
     cluster_paired_bootstrap_ci,
+    compute_continuous_leak_ci,
     compute_delta_fpr_at_tpr,
     compute_matched_tpr_threshold,
     compute_pair_accuracy,
@@ -61,6 +62,8 @@ def _score_samples(
         if extra_kwargs.get("lwrs_window"):
             ws = "-".join(str(x) for x in extra_kwargs["lwrs_window"])
             tag += f"__w{ws}_b{extra_kwargs.get('lwrs_beta', 1e9):.0e}"
+        if extra_kwargs.get("prompt_style", "match") != "match":
+            tag += f"__ps-{extra_kwargs['prompt_style']}"
         if extra_kwargs.get("excl_variant", "neutral") != "neutral":
             tag += f"__ev-{extra_kwargs['excl_variant']}"
         if extra_kwargs.get("excl_block_mode", "none") != "none":
@@ -141,7 +144,14 @@ def _delta_summary(
     ci = cluster_delta_bootstrap_ci(
         ps, ds, gs, None, None, cids, target_tpr=target_tpr, n_resamples=n_boot, seed=seed, tau_a=stats["tau"]
     )
-    return {**stats, "ci_lo": ci["ci_lo"], "ci_hi": ci["ci_hi"], "n_clusters": ci["n_clusters"]}
+    cont = compute_continuous_leak_ci(ds, gs, cids, n_resamples=n_boot, seed=seed)
+    return {
+        **stats,
+        "ci_lo": ci["ci_lo"],
+        "ci_hi": ci["ci_hi"],
+        "n_clusters": ci["n_clusters"],
+        "cont_shift_dist_minus_gt": cont,
+    }
 
 
 def run_smoke(vlm: ScopeForkVLM, cfg: Dict[str, Any], out_dir: Path) -> Dict[str, Any]:

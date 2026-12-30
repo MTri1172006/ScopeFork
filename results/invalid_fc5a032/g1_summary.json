@@ -1,0 +1,26 @@
+{
+  "gate": "G1",
+  "order_is_fix_stop_lwrs": false,
+  "delta_CF": {
+    "tau": 1.0937538146972656,
+    "achieved_tpr": 0.8022222222222222,
+    "fpr_dist": 0.14888888888888888,
+    "fpr_gt": 0.06,
+    "delta": 0.08888888888888888,
+    "ci_lo": 0.05895691609977324,
+    "ci_hi": 0.12244897959183673,
+    "n_clusters": 441
+  },
+  "delta_GF": {
+    "tau": 1.2187557220458984,
+    "achieved_tpr": 0.8022222222222222,
+    "fpr_dist": 0.05333333333333334,
+    "fpr_gt": 0.05333333333333334,
+    "delta": 0.0,
+    "ci_lo": -0.02040816326530612,
+    "ci_hi": 0.018140589569160998,
+    "n_clusters": 441
+  },
+  "ratio_CF_over_GF": null,
+  "note": "GF ([S,G,C,R]) achieved delta=0.0 vs CF ([S,C,G,R]) delta=+0.0889 -> reversed from expected direction!"
+}

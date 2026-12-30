@@ -51,6 +51,7 @@ from src.utils import (
     box_iou,
     cluster_delta_bootstrap_ci,
     cluster_paired_bootstrap_ci,
+    compute_continuous_leak_ci,
     compute_delta_fpr_at_tpr,
     compute_matched_tpr_threshold,
     compute_pair_accuracy,
@@ -80,8 +81,19 @@ class TestConfigAndPrompts(unittest.TestCase):
         self.assertEqual(extract_unary_query("the leftmost red shirt man"), "red shirt man")
         self.assertEqual(extract_unary_query("tallest woman on the far right side"), "woman")
         self.assertEqual(extract_unary_query("blue car next to the tree"), "blue car")
+        # Edge cases caught in Claude Round 3 audit:
+        self.assertEqual(extract_unary_query("second from left"), "")
+        self.assertEqual(extract_unary_query("tallest"), "")
+        self.assertEqual(extract_unary_query("person left of the woman"), "person")
         self.assertTrue(is_relational_or_superlative("the leftmost red circle"))
         self.assertFalse(is_relational_or_superlative("red circle"))
+
+    def test_prompt_styles_match_mloc_unary(self) -> None:
+        im_c = Image.new("RGB", (64, 64), (255, 0, 0))
+        im_g = Image.new("RGB", (128, 128), (0, 255, 0))
+        for ps, expected in [("match", "marked candidate crop"), ("mloc", "this zoomed image"), ("unary", "clearly visible in this image")]:
+            txt = build_dual_CF_parts(im_c, im_g, "red cup", prompt_style=ps)[-1][1]
+            self.assertIn(expected, str(txt))
 
     def test_excl_placebo_word_length_matched(self) -> None:
         # Exclude prefix and length-matched placebo must match word count exactly
@@ -258,7 +270,43 @@ class TestMetricsAndStats(unittest.TestCase):
         self.assertEqual(ci["n_clusters"], 3)
         dci = cluster_delta_bootstrap_ci([2.0, 3.0], [3.0, 3.0], [0.0, 0.0], None, None, ["a", "b"], target_tpr=0.50, n_resamples=200, seed=0)
         self.assertAlmostEqual(dci["mean"], 1.0)
+        cont = compute_continuous_leak_ci([2.0, 4.0], [0.0, 1.0], ["a", "b"], n_resamples=200, seed=0)
+        self.assertAlmostEqual(cont["mean"], 2.5)
         self.assertLess(exact_sign_test(20, 0), 1e-5)
+
+    def test_expanded_crop_disjointness_nu_and_ctx(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            img_p = t / "im.png"
+            Image.new("RGB", (400, 400), (200, 200, 200)).save(img_p)
+            anns = [
+                {
+                    "image_id": "200",
+                    "image_path": str(img_p),
+                    "img_wh": [400, 400],
+                    "expr": "person on the left",
+                    "category": "person",
+                    "gt_box": [10, 10, 80, 150],
+                    "all_boxes": [
+                        {"box": [10, 10, 80, 150], "category": "person"},
+                        {"box": [95, 10, 160, 150], "category": "person"},   # unexpanded IoU=0, EXPANDED touches GT -> must reject!
+                        {"box": [95, 20, 150, 100], "category": "dog"},     # unexpanded IoU=0, EXPANDED touches GT -> must reject!
+                        {"box": [220, 20, 300, 150], "category": "person"}, # clean CTX_neg
+                        {"box": [220, 220, 300, 350], "category": "dog"},   # clean N_u
+                        {"box": [10, 220, 100, 350], "category": "chair"},  # clean distractor
+                    ],
+                }
+            ]
+            recs = build_records_from_annotations("refcoco", anns, excluded_ids=set(), seed=0)
+            parts = partition_manifest(recs)
+            self.assertEqual(len(parts["CTX"]), 1)
+            self.assertEqual(parts["CTX"][0][1].candidate_box, [220.0, 20.0, 300.0, 150.0])
+            self.assertEqual(len(parts["N_u"]), 1)
+            self.assertIn(
+                parts["N_u"][0].candidate_box,
+                [[220.0, 220.0, 300.0, 350.0], [10.0, 220.0, 100.0, 350.0]],
+            )
+            self.assertNotEqual(parts["N_u"][0].candidate_box, [95.0, 20.0, 150.0, 100.0])
 
 
 class TestDatasetsAndIO(unittest.TestCase):

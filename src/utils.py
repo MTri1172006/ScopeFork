@@ -355,15 +355,19 @@ def match_distractor_box_area(
     candidate_box: Sequence[float],
     pool_boxes: Sequence[Sequence[float]],
     img_wh: Tuple[int, int],
+    avoid_boxes: Optional[Sequence[Sequence[float]]] = None,
 ) -> Optional[List[float]]:
-    """Select a real non-GT box disjoint from both candidate and GT, matching total GT area."""
+    """Select a real non-GT box disjoint from candidate, GT (and optional `avoid_boxes`), matching GT area."""
     target_area = sum(box_area(b) for b in gt_boxes)
+    extra = list(avoid_boxes) if avoid_boxes else []
     best_box: Optional[List[float]] = None
     best_diff = float("inf")
     for pb in pool_boxes:
         if box_iou(pb, candidate_box) > 0.0:
             continue
         if any(box_iou(pb, gb) > 0.0 for gb in gt_boxes):
+            continue
+        if any(box_iou(pb, ab) > 0.0 for ab in extra):
             continue
         diff = abs(box_area(pb) - target_area)
         if diff < best_diff:
@@ -533,6 +537,20 @@ def cluster_paired_bootstrap_ci(
     lo = float(np.quantile(boot, alpha / 2.0))
     hi = float(np.quantile(boot, 1.0 - alpha / 2.0))
     return {"mean": float(cluster_means.mean()), "ci_lo": lo, "ci_hi": hi, "n_clusters": int(k)}
+
+
+def compute_continuous_leak_ci(
+    neg_dist_scores: Sequence[float],
+    neg_gt_scores: Sequence[float],
+    neg_clusters: Sequence[Any],
+    n_resamples: int = 5000,
+    seed: int = 0,
+    alpha: float = 0.05,
+) -> Dict[str, float]:
+    """Image-clustered paired bootstrap CI for continuous shift mean(m_dist - m_gt) on N_u."""
+    return cluster_paired_bootstrap_ci(
+        neg_dist_scores, neg_gt_scores, neg_clusters, n_resamples=n_resamples, seed=seed, alpha=alpha
+    )
 
 
 def exact_sign_test(wins: int, losses: int) -> float:

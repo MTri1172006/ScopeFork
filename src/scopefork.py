@@ -147,65 +147,108 @@ def run_arm(
     fork_lam: float = 0.5,
     excl_variant: str = "neutral",
     excl_block_mode: str = "none",
+    prompt_style: str = "match",
     dilate_cells: int = 0,
     outline_px: int = 4,
 ) -> Dict[str, Any]:
     """Execute any locked Spec v1 arm and return standardized score + cost telemetry."""
     vlm.reset_counters()
-    u_phrase = unary_phrase or extract_unary_query(expr)
+    u_phrase = extract_unary_query(expr) if unary_phrase is None else unary_phrase
     g_img = _select_global_view(views, mask_arm)
+    unary_gate_skipped = False
 
     with cuda_timer() as t:
         if arm == "crop_U":
-            res = vlm.forward_yes_no(build_crop_U_parts(views.crop_img, u_phrase))
+            res = vlm.forward_yes_no(build_crop_U_parts(views.crop_img, u_phrase or expr))
             score = res["margin"]
         elif arm == "crop_R":
-            res = vlm.forward_yes_no(build_crop_R_parts(views.crop_img, expr, excl_variant=excl_variant))
+            res = vlm.forward_yes_no(
+                build_crop_R_parts(views.crop_img, expr, excl_variant=excl_variant, prompt_style=prompt_style)
+            )
             score = res["margin"]
         elif arm == "crop_matched":
-            res = vlm.forward_yes_no(build_crop_R_parts(views.crop_matched_img, expr, excl_variant="neutral"))
+            res = vlm.forward_yes_no(
+                build_crop_R_parts(views.crop_matched_img, expr, excl_variant="neutral", prompt_style=prompt_style)
+            )
             score = res["margin"]
         elif arm == "global_matched":
-            res = vlm.forward_yes_no(build_global_only_parts(views.global_matched_orig, expr))
+            res = vlm.forward_yes_no(
+                build_global_only_parts(views.global_matched_orig, expr, prompt_style=prompt_style)
+            )
             score = res["margin"]
         elif arm == "dual_CF":
             res = vlm.forward_yes_no(
-                build_dual_CF_parts(views.crop_img, g_img, expr, excl_variant=excl_variant)
+                build_dual_CF_parts(views.crop_img, g_img, expr, excl_variant=excl_variant, prompt_style=prompt_style)
             )
             score = res["margin"]
-        elif arm == "order_swap":
+        elif arm in ("order_swap", "dual_GF"):
             res = vlm.forward_yes_no(
-                build_order_swap_parts(g_img, views.crop_img, expr, excl_variant=excl_variant)
+                build_order_swap_parts(g_img, views.crop_img, expr, excl_variant=excl_variant, prompt_style=prompt_style)
             )
             score = res["margin"]
         elif arm == "fork":
-            fk = vlm.forward_kv_fork(
-                crop_img=views.crop_img,
-                global_boxed_img=g_img,
-                unary_text=make_unary_text(u_phrase),
-                rel_text=make_expr_text(expr, excl_variant=excl_variant),
-            )
-            s_poe = fork_score(fk["m_cU"], fk["m_d"], mode="poe")
-            s_min = fork_score(fk["m_cU"], fk["m_d"], mode="min")
-            s_lin = fork_score(fk["m_cU"], fk["m_d"], mode="linear", lam=fork_lam)
-            res = {**fk, "score_poe": s_poe, "score_min": s_min, "score_linear": s_lin}
-            score = s_poe
+            if not u_phrase.strip():
+                # No clean head noun after stripping relations -> skip unary gate (s = m_d)
+                unary_gate_skipped = True
+                res_d = vlm.forward_yes_no(
+                    build_dual_CF_parts(views.crop_img, g_img, expr, excl_variant=excl_variant, prompt_style=prompt_style)
+                )
+                m_d = res_d["margin"]
+                res = {
+                    **res_d,
+                    "m_cU": None,
+                    "m_d": m_d,
+                    "score_poe": m_d,
+                    "score_min": m_d,
+                    "score_linear": m_d,
+                    "unary_gate_skipped": True,
+                }
+                score = m_d
+            else:
+                fk = vlm.forward_kv_fork(
+                    crop_img=views.crop_img,
+                    global_boxed_img=g_img,
+                    unary_text=make_unary_text(u_phrase),
+                    rel_text=make_expr_text(expr, excl_variant=excl_variant, prompt_style=prompt_style),
+                )
+                s_poe = fork_score(fk["m_cU"], fk["m_d"], mode="poe")
+                s_min = fork_score(fk["m_cU"], fk["m_d"], mode="min")
+                s_lin = fork_score(fk["m_cU"], fk["m_d"], mode="linear", lam=fork_lam)
+                res = {**fk, "score_poe": s_poe, "score_min": s_min, "score_linear": s_lin, "unary_gate_skipped": False}
+                score = s_poe
         elif arm == "dual_no_cache_reuse":
-            r_u = vlm.forward_yes_no(build_crop_U_parts(views.crop_img, u_phrase))
-            r_d = vlm.forward_yes_no(build_dual_CF_parts(views.crop_img, g_img, expr, excl_variant=excl_variant))
-            score = fork_score(r_u["margin"], r_d["margin"], mode="poe")
-            res = {
-                "m_cU": r_u["margin"],
-                "m_d": r_d["margin"],
-                "score_poe": score,
-                "score_min": fork_score(r_u["margin"], r_d["margin"], mode="min"),
-                "score_linear": fork_score(r_u["margin"], r_d["margin"], mode="linear", lam=fork_lam),
-                "vit_tokens_per_view": r_u["vit_tokens_per_view"] + r_d["vit_tokens_per_view"],
-                "prefill_tokens": r_u["prefill_tokens"] + r_d["prefill_tokens"],
-            }
+            r_d = vlm.forward_yes_no(
+                build_dual_CF_parts(views.crop_img, g_img, expr, excl_variant=excl_variant, prompt_style=prompt_style)
+            )
+            if not u_phrase.strip():
+                unary_gate_skipped = True
+                score = r_d["margin"]
+                res = {
+                    "m_cU": None,
+                    "m_d": score,
+                    "score_poe": score,
+                    "score_min": score,
+                    "score_linear": score,
+                    "unary_gate_skipped": True,
+                    "vit_tokens_per_view": r_d["vit_tokens_per_view"],
+                    "prefill_tokens": r_d["prefill_tokens"],
+                }
+            else:
+                r_u = vlm.forward_yes_no(build_crop_U_parts(views.crop_img, u_phrase))
+                score = fork_score(r_u["margin"], r_d["margin"], mode="poe")
+                res = {
+                    "m_cU": r_u["margin"],
+                    "m_d": r_d["margin"],
+                    "score_poe": score,
+                    "score_min": fork_score(r_u["margin"], r_d["margin"], mode="min"),
+                    "score_linear": fork_score(r_u["margin"], r_d["margin"], mode="linear", lam=fork_lam),
+                    "unary_gate_skipped": False,
+                    "vit_tokens_per_view": r_u["vit_tokens_per_view"] + r_d["vit_tokens_per_view"],
+                    "prefill_tokens": r_u["prefill_tokens"] + r_d["prefill_tokens"],
+                }
         elif arm == "block_all":
-            dual_parts = build_dual_CF_parts(views.crop_img, g_img, expr, excl_variant=excl_variant)
-            crop_parts = build_crop_R_parts(views.crop_img, expr, excl_variant=excl_variant)
+            dual_parts = build_dual_CF_parts(views.crop_img, g_img, expr, excl_variant=excl_variant, prompt_style=prompt_style)
+            crop_parts = build_crop_R_parts(views.crop_img, expr, excl_variant=excl_variant, prompt_style=prompt_style)
             _, dual_lay, _ = vlm.build_inputs(dual_parts, add_generation_prompt=True)
             sched = build_block_all_exact_crop_R_schedule(vlm.num_layers, dual_lay)
             res = vlm.forward_yes_no(
@@ -215,7 +258,7 @@ def run_arm(
             )
             score = res["margin"]
         elif arm in ("block_E", "lwrs", "block_obj_gt", "block_obj_dist", "excl_diag"):
-            dual_parts = build_dual_CF_parts(views.crop_img, g_img, expr, excl_variant=excl_variant)
+            dual_parts = build_dual_CF_parts(views.crop_img, g_img, expr, excl_variant=excl_variant, prompt_style=prompt_style)
             in_dual, dual_lay, grids = vlm.build_inputs(dual_parts, add_generation_prompt=True)
             g_grid = grids[1]
             wh = img_wh or views.global_orig.size
@@ -271,6 +314,8 @@ def run_arm(
     return {
         "arm": arm,
         "mask_arm": mask_arm,
+        "prompt_style": prompt_style,
+        "unary_gate_skipped": bool(unary_gate_skipped),
         "score": float(score),
         "raw": {k: v for k, v in res.items() if k not in ("layout", "grids")},
         "latency_ms": float(t["ms"]),

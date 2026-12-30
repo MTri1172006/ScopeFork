@@ -10,28 +10,28 @@ from PIL import Image
 
 # Frozen positional / comparative / superlative patterns stripped when building U from R
 _POSITIONAL_PHRASES = [
+    r"\b(?:first|second|third|fourth|fifth|last|one|guy|man|woman|person)?\s*from (?:the )?(?:far )?(?:left|right|top|bottom)(?: side| edge| corner)?\b",
     r"\bon the (?:far )?(?:left|right|top|bottom|upper|lower)(?: side| corner| half| edge)?\b",
     r"\bat the (?:very )?(?:left|right|top|bottom|front|back|center|middle)\b",
     r"\bin the (?:far )?(?:left|right|top|bottom|upper|lower|front|back|center|middle|background|foreground)\b",
-    r"\bnext to [a-z0-9\s\-]+\b",
-    r"\bbeside [a-z0-9\s\-]+\b",
-    r"\bbehind [a-z0-9\s\-]+\b",
-    r"\bin front of [a-z0-9\s\-]+\b",
-    r"\bbetween [a-z0-9\s\-]+\b",
-    r"\bclosest to [a-z0-9\s\-]+\b",
-    r"\bfarthest from [a-z0-9\s\-]+\b",
-    r"\bnearest to [a-z0-9\s\-]+\b",
-    r"\bto the (?:left|right) of [a-z0-9\s\-]+\b",
-    r"\babove [a-z0-9\s\-]+\b",
-    r"\bbelow [a-z0-9\s\-]+\b",
+    r"\b(?:to the |on the )?(?:left|right|front|back) of\b.*$",
+    r"\b(?:next to|beside|behind|in front of|between|closest to|farthest from|furthest from|nearest to|above|below|under|over|near)\b.*$",
 ]
 
 _SUPERLATIVE_AND_ORDINAL_WORDS = {
     "left", "right", "leftmost", "rightmost", "top", "bottom", "topmost", "bottommost",
     "upper", "lower", "uppermost", "lowermost", "nearest", "closest", "farthest", "furthest",
     "tallest", "shortest", "largest", "smallest", "biggest", "tiniest", "widest", "narrowest",
-    "oldest", "youngest", "first", "second", "third", "fourth", "fifth", "last", "middle",
-    "center", "central", "front", "back", "far", "near", "other", "another",
+    "oldest", "youngest", "longest", "highest", "lowest", "frontmost", "rearmost",
+    "first", "second", "third", "fourth", "fifth", "last", "middle", "center", "central",
+    "front", "back", "far", "near", "other", "another", "side", "corner", "edge", "half",
+    "most", "least", "more", "less", "bigger", "smaller", "taller", "shorter", "closer", "farther",
+}
+
+_STOPWORDS_NO_NOUN = {
+    "the", "a", "an", "of", "on", "in", "at", "to", "from", "by", "with", "that", "who",
+    "which", "is", "are", "was", "were", "and", "or", "this", "it", "one", "ones", "it's",
+    "his", "her", "their", "my", "our", "very", "just", "only", "all", "both", "each",
 }
 
 
@@ -39,23 +39,22 @@ def extract_unary_query(expr: str) -> str:
     """Frozen deterministic parser: convert referring expression R -> unary U (noun + intrinsic attrs).
 
     Strips positional clauses, comparatives, ordinals, and superlatives so U is answerable
-    purely from the zoomed candidate crop C.
+    purely from the zoomed candidate crop C. Returns `""` when no clean non-relational
+    head noun remains (callers MUST skip the unary gate when `U == ""` and log skip rate!).
     """
     cleaned = expr.strip().lower()
     for pat in _POSITIONAL_PHRASES:
         cleaned = re.sub(pat, " ", cleaned)
     tokens = re.findall(r"[a-z0-9']+", cleaned)
     kept = [t for t in tokens if t not in _SUPERLATIVE_AND_ORDINAL_WORDS]
-    # Remove dangling prepositions/articles at boundaries
-    edge_stop = {"the", "a", "an", "of", "on", "in", "at", "to", "from", "by", "with", "that", "who", "which", "is", "are", "and", "or"}
-    while kept and kept[0] in edge_stop:
+    while kept and kept[0] in _STOPWORDS_NO_NOUN:
         kept.pop(0)
-    while kept and kept[-1] in edge_stop:
+    while kept and kept[-1] in _STOPWORDS_NO_NOUN:
         kept.pop()
-    if not kept:
-        # Safe fallback: keep last content word from original expression
-        orig_toks = re.findall(r"[a-z0-9']+", expr.lower())
-        return orig_toks[-1] if orig_toks else expr.strip()
+    # If every remaining token is still a stopword/pronoun, return "" (skip gate)
+    content = [t for t in kept if t not in _STOPWORDS_NO_NOUN and not t.isdigit()]
+    if not content:
+        return ""
     return " ".join(kept)
 
 
@@ -69,7 +68,7 @@ def is_relational_or_superlative(expr: str) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# Verifier Question Templates (U vs R, and 3-way excl_diag prefix variants)
+# Verifier Question Templates (U vs R, 3 prompt styles, and 3-way excl_diag)
 # ---------------------------------------------------------------------------
 
 EXCL_PREFIX_NEUTRAL = ""
@@ -92,17 +91,25 @@ def make_unary_text(unary_phrase: str) -> str:
     return f"Is there a '{unary_phrase}' clearly visible in this zoomed image? Answer Yes or No."
 
 
-def make_expr_text(expr: str, excl_variant: str = "neutral") -> str:
+def make_expr_text(
+    expr: str,
+    excl_variant: str = "neutral",
+    prompt_style: str = "match",
+) -> str:
     prefix = get_excl_prefix(excl_variant)
-    core = (
-        f"Does the marked candidate crop match the target '{expr}'? "
-        "Answer Yes or No."
-    )
+    if prompt_style == "match":
+        core = f"Does the marked candidate crop match the target '{expr}'? Answer Yes or No."
+    elif prompt_style == "mloc":
+        core = f"Does this zoomed image clearly show the specific '{expr}'? Answer Yes or No."
+    elif prompt_style == "unary":
+        core = f"Is there a {expr} clearly visible in this image? Answer Yes or No."
+    else:
+        raise ValueError(f"Unknown prompt_style: {prompt_style}")
     return f"{prefix}\n{core}" if prefix else core
 
 
 # ---------------------------------------------------------------------------
-# Multimodal Sequence Builders (Explicit Canonical Orderings)
+# Multimodal Sequence Builders (Canonical Reference: dual_GF = [S, G, C, R])
 # ---------------------------------------------------------------------------
 
 def build_crop_U_parts(crop_img: Image.Image, unary_phrase: str) -> List[Tuple[str, object]]:
@@ -118,12 +125,13 @@ def build_crop_R_parts(
     crop_img: Image.Image,
     expr: str,
     excl_variant: str = "neutral",
+    prompt_style: str = "match",
 ) -> List[Tuple[str, object]]:
     """[S, C, R]"""
     return [
         ("text", "Zoomed candidate region:"),
         ("img", crop_img),
-        ("text", make_expr_text(expr, excl_variant=excl_variant)),
+        ("text", make_expr_text(expr, excl_variant=excl_variant, prompt_style=prompt_style)),
     ]
 
 
@@ -132,6 +140,7 @@ def build_dual_CF_parts(
     global_boxed_img: Image.Image,
     expr: str,
     excl_variant: str = "neutral",
+    prompt_style: str = "match",
 ) -> List[Tuple[str, object]]:
     """[S, C, G, R] — Crop-first causal order (C cannot attend to G)."""
     return [
@@ -139,7 +148,7 @@ def build_dual_CF_parts(
         ("img", crop_img),
         ("text", "Full image (red box marks candidate region):"),
         ("img", global_boxed_img),
-        ("text", make_expr_text(expr, excl_variant=excl_variant)),
+        ("text", make_expr_text(expr, excl_variant=excl_variant, prompt_style=prompt_style)),
     ]
 
 
@@ -148,24 +157,29 @@ def build_order_swap_parts(
     crop_img: Image.Image,
     expr: str,
     excl_variant: str = "neutral",
+    prompt_style: str = "match",
 ) -> List[Tuple[str, object]]:
-    """[S, G, C, R] — Global-first legacy order (C can attend to G)."""
+    """[S, G, C, R] — Global-first canonical HARI-AAG reference order."""
     return [
         ("text", "Full image (red box marks candidate region):"),
         ("img", global_boxed_img),
         ("text", "Zoomed candidate region:"),
         ("img", crop_img),
-        ("text", make_expr_text(expr, excl_variant=excl_variant)),
+        ("text", make_expr_text(expr, excl_variant=excl_variant, prompt_style=prompt_style)),
     ]
+
+
+build_dual_GF_parts = build_order_swap_parts
 
 
 def build_global_only_parts(
     global_boxed_img: Image.Image,
     expr: str,
+    prompt_style: str = "match",
 ) -> List[Tuple[str, object]]:
     """[S, G, R] — Matched-token global-only baseline."""
     return [
         ("text", "Full image (red box marks candidate region):"),
         ("img", global_boxed_img),
-        ("text", make_expr_text(expr, excl_variant="neutral")),
+        ("text", make_expr_text(expr, excl_variant="neutral", prompt_style=prompt_style)),
     ]

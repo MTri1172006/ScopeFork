@@ -11,7 +11,7 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 from PIL import Image, ImageDraw
 
 from .prompts import extract_unary_query, is_relational_or_superlative
-from .utils import box_iou, clip_box, match_distractor_box_area
+from .utils import box_iou, clip_box, expand_box, match_distractor_box_area
 
 
 @dataclass
@@ -191,24 +191,16 @@ def build_records_from_annotations(
     max_pairs: int = 500,
     max_nu: int = 500,
     seed: int = 0,
+    expand_margin: float = 0.10,
+    min_pad_px: float = 24.0,
 ) -> List[ScopeSample]:
     """Build clean (P, CTX_neg, N_u) records from normalized per-image annotation dicts.
 
-    Expected schema per item in `annotations`:
-        {
-          "image_id": str,
-          "image_path": str,
-          "img_wh": [w, h],
-          "expr": str,
-          "category": str,
-          "gt_box": [x1, y1, x2, y2],
-          "all_boxes": [{"box": [x1,y1,x2,y2], "category": str}, ...]
-        }
-    Strict hygiene:
+    Strict expanded-crop hygiene (Spec v1 post-audit):
       - Drops any `image_id` in `excluded_ids`.
-      - `CTX_neg`: same category, IoU(cand, gt) == 0.
-      - `N_u`: DIFFERENT category (guarantees crop lacks target head noun!), IoU(cand, gt) == 0.
-      - Matched-area `distractor_box`: real non-GT box disjoint from both candidate and GT.
+      - `CTX_neg`: same category, AND expanded crop `expand_box(cand)` does NOT touch GT (`IoU == 0.0`).
+      - `N_u`: DIFFERENT category, AND expanded crop `expand_box(cand)` intersects NO GT or same-category box!
+      - Matched-area `distractor_box`: real non-GT box disjoint (`IoU == 0.0`) from BOTH `expand_box(cand)` and GT.
     """
     rng = random.Random(seed)
     items = [a for a in annotations if str(a["image_id"]) not in excluded_ids]
@@ -229,23 +221,34 @@ def build_records_from_annotations(
         is_rel = is_relational_or_superlative(expr)
         all_boxes = item.get("all_boxes", [])
         raw_pool = [clip_box(b["box"], wh) for b in all_boxes]
+        same_cat_all = [
+            clip_box(b["box"], wh)
+            for b in all_boxes
+            if str(b.get("category", "")).lower().strip() == cat
+        ]
+        if not same_cat_all:
+            same_cat_all = [gt]
 
-        same_cls = [
-            clip_box(b["box"], wh)
-            for b in all_boxes
-            if str(b.get("category", "")).lower().strip() == cat and box_iou(b["box"], gt) == 0.0
-        ]
-        diff_cls = [
-            clip_box(b["box"], wh)
-            for b in all_boxes
-            if str(b.get("category", "")).lower().strip() != cat and box_iou(b["box"], gt) == 0.0
-        ]
+        same_cls: List[List[float]] = []
+        diff_cls: List[List[float]] = []
+        for b in all_boxes:
+            bb = clip_box(b["box"], wh)
+            bcat = str(b.get("category", "")).lower().strip()
+            exp_bb = expand_box(bb, wh, margin=expand_margin, min_pad_px=min_pad_px)
+            if bcat == cat:
+                if box_iou(exp_bb, gt) == 0.0:
+                    same_cls.append(bb)
+            else:
+                if box_iou(exp_bb, gt) == 0.0 and all(box_iou(exp_bb, sc) == 0.0 for sc in same_cat_all):
+                    diff_cls.append(bb)
 
         pair_id = f"{dataset_name}_pair_{idx}" if (same_cls and n_pairs < max_pairs) else None
         if pair_id is not None:
             sc_neg = rng.choice(same_cls)
-            d_box_p = match_distractor_box_area([gt], gt, raw_pool, wh)
-            d_box_sc = match_distractor_box_area([gt], sc_neg, raw_pool, wh)
+            exp_gt = expand_box(gt, wh, margin=expand_margin, min_pad_px=min_pad_px)
+            exp_sc = expand_box(sc_neg, wh, margin=expand_margin, min_pad_px=min_pad_px)
+            d_box_p = match_distractor_box_area([gt], gt, raw_pool, wh, avoid_boxes=[exp_gt])
+            d_box_sc = match_distractor_box_area([gt], sc_neg, raw_pool, wh, avoid_boxes=[exp_sc])
             out.append(
                 ScopeSample(
                     sample_id=f"{dataset_name}_P_{idx}",
@@ -284,7 +287,8 @@ def build_records_from_annotations(
 
         if diff_cls and n_nu < max_nu:
             nu_neg = rng.choice(diff_cls)
-            d_box_nu = match_distractor_box_area([gt], nu_neg, raw_pool, wh)
+            exp_nu = expand_box(nu_neg, wh, margin=expand_margin, min_pad_px=min_pad_px)
+            d_box_nu = match_distractor_box_area([gt], nu_neg, raw_pool, wh, avoid_boxes=[exp_nu])
             if d_box_nu is not None:
                 out.append(
                     ScopeSample(
@@ -493,23 +497,25 @@ def build_hf_refcoco_manifest(
         seen_img_expr.add(key)
 
         w, h, fn = img_info[img_id]
-        x, y, bw, bh = [float(v) for v in bb[:4]]
-        gt_xyxy = clip_box([x, y, x + bw, y + bh], (w, h))
+        # VERIFIED across refcoco, refcocoplus, refcocog: jxu124/* bbox is [x1, y1, x2, y2] (xyxy)!
+        x1, y1, x2, y2 = [float(v) for v in bb[:4]]
+        gt_xyxy = clip_box([x1, y1, x2, y2], (w, h))
         objs = coco_by_img.get(img_id, [])
         cat_raw = row.get("category_id")
         cat_name = ""
+        best_same_cat_iou = 0.0
         if cat_raw is not None:
-            for cid, cname, _ in objs:
-                if cid == int(cat_raw):
-                    cat_name = cname
-                    break
-        if not cat_name:
-            best_ov = 0.0
-            for _, cname, b in objs:
-                ov = box_iou(gt_xyxy, b)
-                if ov > best_ov:
-                    best_ov = ov
-                    cat_name = cname
+            same_boxes = [b for cid, _, b in objs if cid == int(cat_raw)]
+            if same_boxes:
+                best_same_cat_iou = max(box_iou(gt_xyxy, b) for b in same_boxes)
+                for cid, cname, _ in objs:
+                    if cid == int(cat_raw):
+                        cat_name = cname
+                        break
+        assert best_same_cat_iou > 0.99, (
+            f"Bbox format/alignment failure on {hf_name} [{split}] image_id={img_id} "
+            f"gt_xyxy={gt_xyxy} best_same_cat_iou={best_same_cat_iou:.4f} (expected > 0.99!)"
+        )
         if not cat_name:
             continue
         raw_anns.append(
