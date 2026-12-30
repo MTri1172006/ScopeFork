@@ -1,0 +1,65 @@
+# scopefork v1 frozen configuration
+# Device policy: keep each reported table on ONE device and dtype.
+#   Kaggle T4x2: dtype="float16", attn_implementation="sdpa"
+#   Colab L4:    dtype="bfloat16", attn_implementation="sdpa" (or "flash_attention_2" for non-mask arms)
+
+seed: 0
+
+models:
+  primary_id: "Qwen/Qwen3-VL-2B-Instruct"
+  confirm_large_id: "Qwen/Qwen2.5-VL-7B-Instruct"
+  candidates:
+    - "Qwen/Qwen3-VL-2B-Instruct"
+    - "Qwen/Qwen3-VL-4B-Instruct"
+    - "Qwen/Qwen2.5-VL-7B-Instruct"
+    - "HuggingFaceTB/SmolVLM2-2.2B-Instruct"
+    - "OpenGVLab/InternVL3-2B-hf"
+  dtype: "float16"
+  attn_implementation: "sdpa"
+  device: "cuda:0"
+
+budgets:
+  tok_pixels: 1024            # ~32x32 pixels per merged visual token (patch=16, merge=2)
+  crop_tokens: 256            # C view budget
+  global_tokens: 512          # G view budget (boxed global scene)
+  hires_crop_tokens: 768      # matched-token crop-only baseline (C + G)
+  global_matched_tokens: 768  # matched-token global-only baseline (C + G)
+  min_crop_pixels: 50176      # 224 * 224
+  expand_margin: 0.10
+  min_pad_px: 24.0
+  blur_radius: 15.0           # Gaussian blur radius for gt_mask / dist_mask
+  box_outline_px: 4           # Red bounding-box thickness drawn on G
+  token_box_dilate_cells: 0   # Optional dilation when mapping box -> I token set
+
+verification:
+  target_tpr: 0.80            # Matched operating point on clean P for Δ = FPR_dist - FPR_gt
+  fork_lambda_dev: 0.5        # Linear ablation weight: λ*m_cU + (1-λ)*m_d (tuned on dev only)
+  yes_candidates: ["Yes", " Yes"]
+  no_candidates: ["No", " No"]
+
+lwrs:
+  # Gate G3 sweep (on dev split only; freeze ONE (window, beta) before confirm)
+  window_size: 4
+  window_starts_28: [0, 4, 8, 12, 16, 20]   # Six 4-layer windows for 28-layer Qwen3-VL-2B
+  screen_beta: 1.0e9                        # Treated as +inf (hard mask)
+  finetune_betas: [2.0, 4.0]                # Tested only on top-2 windows from inf screen
+  frozen_window: []                         # Populate after G3 passes on dev
+  frozen_beta: null                         # Populate after G3 passes on dev
+
+gates:
+  g0_min_pairs: 400
+  g0_min_dual_gain_pp: 5.0
+  g0_min_delta_dual_pp: 4.0
+  g1_order_fix_ratio: 0.40                  # If Δ(CF)/Δ(GF) <= 0.40 -> ordering is fix; stop LWRS
+  g2_block_all_min_agree: 0.995             # Must match crop_R on >=99.5% of decisions
+  g2_max_vit_share: 0.40                    # ViT share <= 0.40 to pursue LLM LWRS
+  g2_min_block_e_cut: 0.60                  # block_E must cut Δ by >=60%
+  g3_min_r_sum: 1.30                        # R_leak + R_ctx >= 1.30 (CI lo > 1.0)
+  g3_min_margin_over_fork: 0.10             # Paired CI lo > 0.0
+  bootstrap_resamples: 5000
+
+paths:
+  data_dir: "./data"
+  manifests_dir: "./manifests"
+  results_dir: "./results"
+  exclude_image_ids_json: ""                # Path to JSON list of COCO image_ids used in Phases 1-2 / LoRA

@@ -1,0 +1,34 @@
+# Preregistration — `scopefork` v1 Go/No-Go Gates & Confirmation Protocol
+
+- **Status:** Committed **prior** to running any `scopefork` GPU experiment.
+- **Dev vs. Confirm Split Hygiene:**
+  - **Dev (exploratory only):** `V*Bench` and any COCO `image_id` previously examined in `HARI-AAG` Phases 1–2 or `CMI-LoRA` training. Never report `V*Bench` as a confirmation result.
+  - **Confirm (untouched):** Fresh **`RefCOCO`** (positional/spatial relations such as *leftmost/rightmost/top/bottom*), **`RefCOCO+`** (non-location multi-instance attributes/comparatives), and **`Ref-L4`** (Objects365 subset), reported **separately**. Every COCO `image_id` listed in `--exclude-image-ids-json` (Phases 1–2 & LoRA train) is stripped programmatically and asserted disjoint (`0` overlap). Manifests + SHA-256 checksums must be committed before running confirm evaluation.
+
+---
+
+## 1. Locked Go/No-Go Diagnostic Gates (`Qwen/Qwen3-VL-2B-Instruct`, `<1h` each)
+
+Time one batch before scaling any gate; `G3` is the gate most likely to exceed 1 hour.
+
+| Gate | Exact Test | Locked Pass Criterion | On Fail / Stop Rule |
+| :--- | :--- | :--- | :--- |
+| **`G0` (Premise)** | `crop_R` vs `dual_CF` on `CTX` pairs ($\ge 400$ paired) and `N_u` negatives | $A_{\text{dual}} - A_{\text{crop}} \ge 5.0\text{ pp}$ **and** $\Delta_{\text{dual}} \ge 4.0\text{ pp}$ (both image-clustered 95% CI lower bounds $> 0$) | **Stop method work** (context or leakage premise not supported). |
+| **`G1` (Order Swap)** | `dual_CF` (`[S,C,G,R]`) vs `order_swap` (`[S,G,C,R]`) on `P` + `N_u` | Report ratio $\Delta(\text{CF}) / \Delta(\text{GF})$ | If $\Delta(\text{CF})/\Delta(\text{GF}) \le 0.40$: **ordering is the fix; stop `LWRS`**. |
+| **`G2` (Causal Route)** | (a) `block_all` vs `crop_R` agreement; (b) `splice(a,b)` ViT+DeepStack share; (c) `block_E` all layers + `block_obj` (`GT` vs matched distractor) + `excl_diag` (3×3 DiD) | (a) $\ge 99.5\%$ decision agreement; (b) $\text{ViT share} \le 0.40$; (c) `block_E` cuts $\Delta$ by $\ge 60\%$ | Mismatch in (a) is an **implementation bug** — fix before proceeding. Otherwise **drop `LWRS`** and report route decomposition. |
+| **`G3` (Layer Window)** | On dev only: screen six 4-layer windows `[0..3], [4..7], [8..11], [12..15], [16..19], [20..23]` at $\beta=\infty$, then test $\beta \in \{2, 4\}$ on the best 2 windows | $R_{\text{leak}} + R_{\text{ctx}} \ge 1.30$ (95% CI lo $> 1.0$) **and** beats `fork` ($s_{\text{poe}}$) by $\ge +0.10$ (paired 95% CI lo $> 0$) | **`fork` is the recommendation**; do not tune extra windows or betas post-hoc. |
+
+---
+
+## 2. Confirmation Protocol (If G3 Passes)
+
+1. Freeze the single winning `(W, β)` in `configs/default.yaml` (`lwrs.frozen_window`, `lwrs.frozen_beta`).
+2. Run **one** frozen configuration across untouched `RefCOCO`, `RefCOCO+`, and `Ref-L4` confirm manifests (never re-tune per benchmark).
+3. Replicate on **`Qwen/Qwen2.5-VL-7B-Instruct`** (Colab L4 BF16 or T4×2 FP16 sharded).
+4. Always report matched-token baselines (`global_matched`, `crop_matched`, `dual_no_cache_reuse`) on the **same device and dtype** with p50/p95 wall-clock latency and peak VRAM.
+
+---
+
+## 3. Deviations Log
+
+*(Append any hardware/IO/parser deviations here with timestamp, commit SHA, and confirmation of zero prompt/threshold/metric changes.)*

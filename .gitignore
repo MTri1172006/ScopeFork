@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+
+# Data, caches, checkpoints, large outputs
+data/
+outputs/
+hf_cache/
+*.pt
+*.pth
+*.bin
+*.safetensors
+*.ckpt
+*.zip
+
+# Keep small summaries and manifests if explicitly committed
+!results/.gitkeep
+!manifests/.gitkeep
+
+# Jupyter / OS
+.ipynb_checkpoints/
+.DS_Store
+Thumbs.db
