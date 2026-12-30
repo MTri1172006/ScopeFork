@@ -101,6 +101,12 @@ def make_expr_text(
         core = f"Does the marked candidate crop match the target '{expr}'? Answer Yes or No."
     elif prompt_style == "mloc":
         core = f"Does this zoomed image clearly show the specific '{expr}'? Answer Yes or No."
+    elif prompt_style == "swap1":
+        # 2x2 factorial: mloc referent ("this zoomed image") + match predicate ("match the target")
+        core = f"Does this zoomed image match the target '{expr}'? Answer Yes or No."
+    elif prompt_style == "swap2":
+        # 2x2 factorial: match referent ("the marked candidate crop") + mloc predicate ("clearly show the specific")
+        core = f"Does the marked candidate crop clearly show the specific '{expr}'? Answer Yes or No."
     elif prompt_style == "unary":
         core = f"Is there a {expr} clearly visible in this image? Answer Yes or No."
     else:

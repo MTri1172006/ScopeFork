@@ -95,6 +95,22 @@ class TestConfigAndPrompts(unittest.TestCase):
             txt = build_dual_CF_parts(im_c, im_g, "red cup", prompt_style=ps)[-1][1]
             self.assertIn(expected, str(txt))
 
+    def test_referent_binding_2x2_and_excl_placebo(self) -> None:
+        im_c = Image.new("RGB", (64, 64), (255, 0, 0))
+        im_g = Image.new("RGB", (128, 128), (0, 255, 0))
+        p_match = str(build_order_swap_parts(im_g, im_c, "flag", prompt_style="match")[-1][1])
+        p_mloc = str(build_order_swap_parts(im_g, im_c, "flag", prompt_style="mloc")[-1][1])
+        p_swap1 = str(build_order_swap_parts(im_g, im_c, "flag", prompt_style="swap1")[-1][1])
+        p_swap2 = str(build_order_swap_parts(im_g, im_c, "flag", prompt_style="swap2")[-1][1])
+        p_excl = str(build_order_swap_parts(im_g, im_c, "flag", excl_variant="exclude", prompt_style="mloc")[-1][1])
+        p_plac = str(build_order_swap_parts(im_g, im_c, "flag", excl_variant="placebo", prompt_style="mloc")[-1][1])
+        self.assertEqual(p_match, "Does the marked candidate crop match the target 'flag'? Answer Yes or No.")
+        self.assertEqual(p_mloc, "Does this zoomed image clearly show the specific 'flag'? Answer Yes or No.")
+        self.assertEqual(p_swap1, "Does this zoomed image match the target 'flag'? Answer Yes or No.")
+        self.assertEqual(p_swap2, "Does the marked candidate crop clearly show the specific 'flag'? Answer Yes or No.")
+        self.assertTrue(p_excl.startswith(EXCL_PREFIX_EXCLUDE + "\n") and p_excl.endswith(p_mloc))
+        self.assertTrue(p_plac.startswith(EXCL_PREFIX_PLACEBO + "\n") and p_plac.endswith(p_mloc))
+
     def test_excl_placebo_word_length_matched(self) -> None:
         # Exclude prefix and length-matched placebo must match word count exactly
         self.assertEqual(len(EXCL_PREFIX_EXCLUDE.split()), len(EXCL_PREFIX_PLACEBO.split()))
