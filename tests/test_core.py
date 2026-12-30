@@ -386,5 +386,58 @@ class TestDatasetsAndIO(unittest.TestCase):
             self.assertAlmostEqual(res["k1"]["score"], 1.25)
 
 
+class TestOracleRoiFeasibility(unittest.TestCase):
+    def test_deterministic_shuffle_and_strip_prefix(self) -> None:
+        from scripts.run_oracle_roi_feasibility import deterministic_shuffle_options, strip_option_prefix
+        opts = ["(A) red", "B. blue", "C) green", "D: yellow"]
+        s1, g1 = deterministic_shuffle_options(opts, "0-direct_attributes-sa_1")
+        s2, g2 = deterministic_shuffle_options(opts, "0-direct_attributes-sa_1")
+        self.assertEqual((s1, g1), (s2, g2))
+        self.assertEqual(s1["ABCD".index(g1)], "(A) red")
+        self.assertEqual(strip_option_prefix("(A) red"), "red")
+        self.assertEqual(strip_option_prefix("C) green"), "green")
+
+    def test_format_box_labeled_draw_and_budget_split(self) -> None:
+        from scripts.run_oracle_roi_feasibility import (
+            VSTAR_ARMS, build_arm_parts, draw_labeled_boxes, format_box_1000, split_crop_token_budget,
+        )
+        self.assertEqual(format_box_1000([50, 100, 250, 400], (1000, 1000)), "[50, 100, 250, 400]")
+        self.assertEqual(split_crop_token_budget(1024, 1), 1024)
+        self.assertEqual(split_crop_token_budget(1024, 2), 512)
+        self.assertEqual(split_crop_token_budget(1024, 3), 341)
+        im = Image.new("RGB", (400, 300), (120, 120, 120))
+        vis = draw_labeled_boxes(im, [[10, 10, 80, 80], [200, 150, 320, 260]])
+        self.assertEqual(vis.size, im.size)
+        self.assertFalse(np.array_equal(np.asarray(vis), np.asarray(im)))
+        for arm in VSTAR_ARMS:
+            parts = build_arm_parts(
+                arm, im, "Which object is left?", ["cat", "dog", "car", "tree"],
+                [[10, 10, 80, 80], [200, 150, 320, 260]], ["cat", "dog"],
+                [[12, 12, 78, 78], [205, 155, 315, 255]],
+            )
+            self.assertTrue(len(parts) >= 2)
+            # Zero global images on oracle_crops_only_coords (2 GT boxes -> exactly 2 images)
+            n_imgs = sum(1 for k, _ in parts if k == "img")
+            if arm == "oracle_crops_only_coords":
+                self.assertEqual(n_imgs, 2)
+            elif arm in ("oracle_separate_labeled", "gtc_all_separate_labeled"):
+                self.assertEqual(n_imgs, 3)
+
+    def test_clustered_ci_and_circular_eval(self) -> None:
+        from scripts.run_oracle_roi_feasibility import clustered_paired_acc_ci, compute_circular_eval
+        ci = clustered_paired_acc_ci([1, 1, 1, 0, 1, 1], [0, 0, 1, 0, 0, 1], [0, 0, 1, 1, 2, 2], n_resamples=1000, seed=0)
+        self.assertAlmostEqual(ci["diff"], 0.5)
+        self.assertEqual(ci["n_a_only"], 3)
+        self.assertEqual(ci["n_b_only"], 0)
+        rows = [
+            {"qid": 0, "correct": 1}, {"qid": 0, "correct": 1}, {"qid": 0, "correct": 1}, {"qid": 0, "correct": 1},
+            {"qid": 1, "correct": 1}, {"qid": 1, "correct": 1}, {"qid": 1, "correct": 1}, {"qid": 1, "correct": 0},
+        ]
+        ce = compute_circular_eval(rows)
+        self.assertAlmostEqual(ce["row_acc"], 7 / 8)
+        self.assertAlmostEqual(ce["circular_eval_acc"], 0.5)
+        self.assertEqual(ce["circular_eval_hits"], 1)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
