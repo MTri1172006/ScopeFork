@@ -110,10 +110,10 @@ def run_score(args: argparse.Namespace) -> None:
 
     device = args.device or f"cuda:{args.shard}"
     vlm = ScopeForkVLM(
-        model_id=str(cfg["models"]["primary_vlm"]),
+        model_id=str(cfg["models"]["primary_id"]),
         dtype=args.dtype,
         device=device,
-        attn_impl=str(cfg["models"].get("attn_impl", "sdpa")),
+        attn_implementation=str(cfg["models"].get("attn_implementation", "sdpa")),
     )
 
     img_cache: Dict[str, Image.Image] = {}
