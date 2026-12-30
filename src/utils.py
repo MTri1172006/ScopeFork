@@ -249,6 +249,43 @@ def blur_boxes_preserving_crop(
     return out, ratio
 
 
+def blur_matched_area_distractor(
+    img: Image.Image,
+    distractor_box: Sequence[float],
+    target_area_px: float,
+    preserve_box: Sequence[float],
+    gt_boxes: Sequence[Sequence[float]],
+    radius: float = 15.0,
+) -> Tuple[Image.Image, float]:
+    """Center-scale `distractor_box` to match `target_area_px` while keeping crop & GT unblurred."""
+    base = img.convert("RGB")
+    blurred = base.filter(ImageFilter.GaussianBlur(radius=radius))
+    w, h = base.size
+    dx1, dy1, dx2, dy2 = [float(v) for v in clip_box(distractor_box, (w, h))]
+    cx, cy = 0.5 * (dx1 + dx2), 0.5 * (dy1 + dy2)
+    cur_w = max(1.0, dx2 - dx1)
+    cur_h = max(1.0, dy2 - dy1)
+    aspect = max(0.3, min(3.0, cur_w / cur_h))
+    area = max(1.0, float(target_area_px))
+    bw = math.sqrt(area * aspect)
+    bh = area / max(1.0, bw)
+    scaled = clip_box([cx - 0.5 * bw, cy - 0.5 * bh, cx + 0.5 * bw, cy + 0.5 * bh], (w, h))
+
+    mask = Image.new("L", (w, h), 0)
+    mdraw = ImageDraw.Draw(mask)
+    mdraw.rectangle([int(round(v)) for v in scaled], fill=255)
+    # Never blur candidate crop or any GT box
+    px1, py1, px2, py2 = [int(round(v)) for v in clip_box(preserve_box, (w, h))]
+    mdraw.rectangle([px1, py1, px2, py2], fill=0)
+    for g in gt_boxes:
+        gx1, gy1, gx2, gy2 = [int(round(v)) for v in clip_box(g, (w, h))]
+        mdraw.rectangle([gx1, gy1, gx2, gy2], fill=0)
+
+    out = Image.composite(blurred, base, mask)
+    mask_arr = np.asarray(mask, dtype=np.uint8)
+    return out, float((mask_arr > 0).mean())
+
+
 def assert_crop_identical(
     img_a: Image.Image,
     img_b: Image.Image,

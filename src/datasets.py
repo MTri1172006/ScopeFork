@@ -307,3 +307,235 @@ def build_records_from_annotations(
 
     assert_zero_overlap(out, excluded_ids, label=dataset_name)
     return out
+
+
+# ---------------------------------------------------------------------------
+# Automatic HuggingFace + Threaded COCO Manifest Downloaders (1-Click Colab/Kaggle)
+# ---------------------------------------------------------------------------
+
+COCO_INSTANCES_HF_URL = (
+    "https://huggingface.co/datasets/openflamingo/eval_benchmark/resolve/"
+    "287b8dbaea1d27cdd8007060c184a37e7ecdeb73/mscoco_karpathy/annotations/instances_train2014.json"
+)
+COCO_ANNOT_ZIP_URL = "http://images.cocodataset.org/annotations/annotations_trainval2014.zip"
+
+
+def ensure_coco_instances(data_dir: str | Path) -> Path:
+    import urllib.request
+    import zipfile
+
+    ann_path = Path(data_dir) / "coco" / "instances_train2014.json"
+    if ann_path.exists() and ann_path.stat().st_size > 1_000_000:
+        return ann_path
+    ann_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = ann_path.with_suffix(".part")
+    try:
+        urllib.request.urlretrieve(COCO_INSTANCES_HF_URL, tmp)
+        tmp.replace(ann_path)
+        return ann_path
+    except Exception:
+        zip_path = ann_path.parent / "annotations_trainval2014.zip"
+        urllib.request.urlretrieve(COCO_ANNOT_ZIP_URL, zip_path)
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            with zf.open("annotations/instances_train2014.json") as src, open(ann_path, "wb") as dst:
+                dst.write(src.read())
+        return ann_path
+
+
+def load_coco_annotations_index(
+    instances_path: str | Path,
+) -> Tuple[Dict[int, Tuple[int, int, str]], Dict[int, List[Tuple[int, str, List[float]]]]]:
+    from collections import defaultdict
+
+    raw = json.loads(Path(instances_path).read_text(encoding="utf-8"))
+    cat_names = {int(c["id"]): str(c["name"]) for c in raw.get("categories", [])}
+    img_info: Dict[int, Tuple[int, int, str]] = {
+        int(im["id"]): (int(im["width"]), int(im["height"]), str(im["file_name"]))
+        for im in raw["images"]
+    }
+    by_img: Dict[int, List[Tuple[int, str, List[float]]]] = defaultdict(list)
+    for ann in raw["annotations"]:
+        if ann.get("iscrowd", 0):
+            continue
+        x, y, w, h = [float(v) for v in ann["bbox"]]
+        if w <= 2.0 or h <= 2.0:
+            continue
+        cid = int(ann["category_id"])
+        by_img[int(ann["image_id"])].append((cid, cat_names.get(cid, str(cid)), [x, y, x + w, y + h]))
+    return img_info, by_img
+
+
+def download_coco_images(
+    file_names: Sequence[str],
+    img_dir: str | Path,
+    max_workers: int = 16,
+) -> Set[str]:
+    import concurrent.futures
+    import urllib.request
+
+    d = Path(img_dir)
+    d.mkdir(parents=True, exist_ok=True)
+    missing = [fn for fn in sorted(set(file_names)) if not (d / fn).exists()]
+
+    def _fetch(fn: str) -> Optional[str]:
+        dest = d / fn
+        split = "val2014" if "val2014" in fn else "train2014"
+        url = f"http://images.cocodataset.org/{split}/{fn}"
+        try:
+            tmp = dest.with_suffix(".part")
+            urllib.request.urlretrieve(url, tmp)
+            tmp.replace(dest)
+            return fn
+        except Exception:
+            return None
+
+    if missing:
+        try:
+            from tqdm import tqdm
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as ex:
+                list(tqdm(ex.map(_fetch, missing), total=len(missing), desc="DownloadCOCO"))
+        except ImportError:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as ex:
+                list(ex.map(_fetch, missing))
+    return {fn for fn in file_names if (d / fn).exists() and (d / fn).stat().st_size > 1000}
+
+
+def _extract_hf_expr(row: Dict[str, Any]) -> str:
+    for key in ("raw", "caption", "sentence", "question", "expr"):
+        val = row.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    sents = row.get("sentences")
+    if isinstance(sents, list) and sents:
+        first = sents[0]
+        if isinstance(first, dict):
+            return str(first.get("raw") or first.get("sent") or "").strip()
+        if isinstance(first, str):
+            return first.strip()
+    return ""
+
+
+def _extract_hf_image_id(row: Dict[str, Any]) -> Optional[int]:
+    if row.get("image_id") is not None:
+        try:
+            return int(row["image_id"])
+        except Exception:
+            pass
+    fn = str(row.get("file_name") or "")
+    digits = "".join(ch for ch in fn.rsplit("_", 1)[-1] if ch.isdigit())
+    return int(digits) if digits else None
+
+
+def get_hf_refcoco_image_ids(hf_name: str, splits: Sequence[str] = ("validation", "test")) -> Set[str]:
+    from datasets import load_dataset
+
+    ds_dict = load_dataset(hf_name)
+    ids: Set[str] = set()
+    for sp in splits:
+        names = [sp]
+        if sp == "validation" and "val" in ds_dict:
+            names = ["val"]
+        elif sp == "test" and sp not in ds_dict:
+            names = [k for k in ("testA", "testB") if k in ds_dict]
+        for nm in names:
+            if nm not in ds_dict:
+                continue
+            for row in ds_dict[nm]:
+                iid = _extract_hf_image_id(row)
+                if iid is not None:
+                    ids.add(str(iid))
+    return ids
+
+
+def build_hf_refcoco_manifest(
+    hf_name: str,
+    split: str,
+    dataset_tag: str,
+    data_dir: str | Path,
+    excluded_ids: Set[str],
+    img_info: Dict[int, Tuple[int, int, str]],
+    coco_by_img: Dict[int, List[Tuple[int, str, List[float]]]],
+    max_pairs: int = 450,
+    max_nu: int = 450,
+    seed: int = 0,
+    prefer_relational: bool = False,
+) -> List[ScopeSample]:
+    """Build clean (P, CTX_neg, N_u) manifest directly from HuggingFace RefCOCO / RefCOCO+."""
+    from datasets import concatenate_datasets, load_dataset
+
+    ds_dict = load_dataset(hf_name)
+    if split in ds_dict:
+        ds = ds_dict[split]
+    elif split == "validation" and "val" in ds_dict:
+        ds = ds_dict["val"]
+    elif split == "test" and "testA" in ds_dict:
+        ds = concatenate_datasets([ds_dict[k] for k in ("testA", "testB") if k in ds_dict])
+    else:
+        raise KeyError(f"Split {split} not found in {hf_name}; available={list(ds_dict.keys())}")
+
+    img_dir = Path(data_dir) / "coco" / "images"
+    raw_anns: List[Dict[str, Any]] = []
+    seen_img_expr: Set[Tuple[int, str]] = set()
+    for row in ds:
+        img_id = _extract_hf_image_id(row)
+        if img_id is None or str(img_id) in excluded_ids or img_id not in img_info:
+            continue
+        expr = _extract_hf_expr(row)
+        bb = row.get("bbox")
+        if not expr or not bb or len(bb) < 4:
+            continue
+        if prefer_relational and not is_relational_or_superlative(expr):
+            continue
+        key = (img_id, expr.lower())
+        if key in seen_img_expr:
+            continue
+        seen_img_expr.add(key)
+
+        w, h, fn = img_info[img_id]
+        x, y, bw, bh = [float(v) for v in bb[:4]]
+        gt_xyxy = clip_box([x, y, x + bw, y + bh], (w, h))
+        objs = coco_by_img.get(img_id, [])
+        cat_raw = row.get("category_id")
+        cat_name = ""
+        if cat_raw is not None:
+            for cid, cname, _ in objs:
+                if cid == int(cat_raw):
+                    cat_name = cname
+                    break
+        if not cat_name:
+            best_ov = 0.0
+            for _, cname, b in objs:
+                ov = box_iou(gt_xyxy, b)
+                if ov > best_ov:
+                    best_ov = ov
+                    cat_name = cname
+        if not cat_name:
+            continue
+        raw_anns.append(
+            {
+                "image_id": str(img_id),
+                "image_path": str(img_dir / fn),
+                "file_name": fn,
+                "img_wh": [w, h],
+                "expr": expr,
+                "category": cat_name,
+                "gt_box": gt_xyxy,
+                "all_boxes": [{"box": b, "category": cn} for _, cn, b in objs],
+            }
+        )
+
+    # Pre-filter to records with enough boxes before downloading images to keep download fast
+    samples = build_records_from_annotations(
+        dataset_name=dataset_tag,
+        annotations=raw_anns,
+        excluded_ids=excluded_ids,
+        max_pairs=max_pairs,
+        max_nu=max_nu,
+        seed=seed,
+    )
+    needed_fns = sorted({Path(s.image_path).name for s in samples})
+    avail = download_coco_images(needed_fns, img_dir)
+    kept = [s for s in samples if Path(s.image_path).name in avail]
+    assert_zero_overlap(kept, excluded_ids, label=dataset_tag)
+    return kept

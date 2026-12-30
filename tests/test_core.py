@@ -31,6 +31,7 @@ from src.masks import (
     build_lwrs_schedule,
     map_local_to_global_indices,
     numpy_causal_attention_ref,
+    replace_attention_mask_arg,
 )
 from src.prompts import (
     EXCL_PREFIX_EXCLUDE,
@@ -46,6 +47,7 @@ from src.utils import (
     assert_crop_identical,
     bbox_to_token_sets,
     blur_boxes_preserving_crop,
+    blur_matched_area_distractor,
     box_iou,
     cluster_delta_bootstrap_ci,
     cluster_paired_bootstrap_ci,
@@ -117,9 +119,18 @@ class TestGeometryAndBlurControls(unittest.TestCase):
 
         cand = [20, 20, 80, 80]
         gt_img, gt_area = blur_boxes_preserving_crop(img, [[200, 20, 260, 80]], preserve_box=cand, radius=8.0)
-        dist_img, dist_area = blur_boxes_preserving_crop(img, [[200, 150, 260, 210]], preserve_box=cand, radius=8.0)
+        dist_img, dist_area = blur_matched_area_distractor(
+            img,
+            distractor_box=[200, 150, 240, 190],  # intentionally smaller raw box -> center-scaled to match GT!
+            target_area_px=gt_area * 320 * 240,
+            preserve_box=cand,
+            gt_boxes=[[200, 20, 260, 80]],
+            radius=8.0,
+        )
         assert_crop_identical(gt_img, dist_img, cand)
-        self.assertAlmostEqual(gt_area, dist_area, places=4)
+        # GT box must stay unblurred in dist_img
+        assert_crop_identical(img, dist_img, [200, 20, 260, 80])
+        self.assertLess(abs(gt_area - dist_area), 0.005)
 
     def test_assert_crop_identical_catches_tampering(self) -> None:
         a = Image.new("RGB", (100, 100), (0, 0, 0))
@@ -192,6 +203,18 @@ class TestAttentionMasksAndEquivalence(unittest.TestCase):
     def test_all_masked_row_raises(self) -> None:
         with self.assertRaises(ValueError):
             build_causal_additive_bias(seq_len=3, query_indices=[0], blocked_key_indices=[0], beta=1e9)
+
+    def test_replace_attention_mask_arg_tensor_and_dict(self) -> None:
+        sentinel = object()
+        # Tensor / None mask case
+        out_t = replace_attention_mask_arg({"attention_mask": "old", "x": 1}, sentinel)
+        self.assertIs(out_t["attention_mask"], sentinel)
+        self.assertEqual(out_t["x"], 1)
+        # transformers 5.x dict mask case
+        out_d = replace_attention_mask_arg({"attention_mask": {"full_attention": "old", "sliding_attention": "old2"}}, sentinel)
+        self.assertIsInstance(out_d["attention_mask"], dict)
+        self.assertIs(out_d["attention_mask"]["full_attention"], sentinel)
+        self.assertIs(out_d["attention_mask"]["sliding_attention"], sentinel)
 
 
 class TestMetricsAndStats(unittest.TestCase):

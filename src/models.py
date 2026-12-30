@@ -20,7 +20,7 @@ import numpy as np
 import torch
 from PIL import Image
 
-from .masks import ViewTokenLayout, to_torch_4d_mask
+from .masks import ViewTokenLayout, replace_attention_mask_arg, to_torch_4d_mask
 
 
 def resolve_dtype(dtype_str: str) -> torch.dtype:
@@ -305,9 +305,7 @@ class ScopeForkVLM:
             mask_4d = cache_4d[lid]
 
             def _pre_hook(module: torch.nn.Module, args: Tuple[Any, ...], kwargs: Dict[str, Any]):
-                new_kwargs = dict(kwargs)
-                new_kwargs["attention_mask"] = mask_4d
-                return args, new_kwargs
+                return args, replace_attention_mask_arg(kwargs, mask_4d)
 
             return _pre_hook
 
@@ -326,7 +324,7 @@ class ScopeForkVLM:
         self,
         parts: Sequence[Tuple[str, Any]],
         bias_schedule: Optional[Dict[int, np.ndarray]] = None,
-        override_post_image_pos_from_layout: Optional[Tuple[ViewTokenLayout, ViewTokenLayout]] = None,
+        override_post_image_pos_from_parts: Optional[Sequence[Tuple[str, Any]]] = None,
     ) -> Dict[str, Any]:
         """Single forward pass returning margin, p_yes, yn_prob_mass, token counts, and layout."""
         inputs, layout, grids = self.build_inputs(parts, add_generation_prompt=True)
@@ -334,17 +332,26 @@ class ScopeForkVLM:
         prefill_tokens = int(inputs["input_ids"].shape[1])
 
         fwd_inputs = dict(inputs)
-        if override_post_image_pos_from_layout is not None:
-            # Align T position IDs with `crop_R` (required for block_all == crop_R check)
-            dual_lay, crop_lay = override_post_image_pos_from_layout
-            shift = dual_lay.post_image_tokens[0] - crop_lay.post_image_tokens[0]
+        if override_post_image_pos_from_parts is not None:
+            # Copy exact crop_R position_ids (2D or 3D M-RoPE `(3, B, L)`) into T tokens of dual_CF
+            crop_inputs, crop_lay, _ = self.build_inputs(
+                override_post_image_pos_from_parts, add_generation_prompt=True
+            )
+            crop_pos = self._compute_position_ids(crop_inputs)
             base_pos = self._compute_position_ids(fwd_inputs)
             pos = base_pos.clone()
-            t_idx = torch.as_tensor(dual_lay.post_image_tokens, dtype=torch.long, device=pos.device)
+            dual_t = layout.post_image_tokens
+            crop_t = crop_lay.post_image_tokens
+            if len(dual_t) != len(crop_t):
+                raise AssertionError(
+                    f"Post-image token length mismatch for block_all M-RoPE copy: {len(dual_t)} vs {len(crop_t)}"
+                )
+            d_idx = torch.as_tensor(dual_t, dtype=torch.long, device=pos.device)
+            c_idx = torch.as_tensor(crop_t, dtype=torch.long, device=crop_pos.device)
             if pos.ndim == 3:
-                pos[:, :, t_idx] = pos[:, :, t_idx] - shift
+                pos[:, :, d_idx] = crop_pos[:, :, c_idx].to(pos.device)
             else:
-                pos[:, t_idx] = pos[:, t_idx] - shift
+                pos[:, d_idx] = crop_pos[:, c_idx].to(pos.device)
             fwd_inputs["position_ids"] = pos
 
         with self.layer_mask_hooks(bias_schedule or {}):

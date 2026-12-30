@@ -47,7 +47,7 @@ python tests/test_core.py
 
 ```powershell
 cd D:\Research\scopefork
-git remote add origin https://github.com/<YOUR_USERNAME>/scopefork.git
+git remote add origin https://github.com/MTri1172006/ScopeFork.git
 git push -u origin main
 ```
 
@@ -56,20 +56,20 @@ git push -u origin main
 ## Quickstart on Kaggle T4×2 (FP16) or Colab L4 (BF16)
 
 ```bash
-git clone https://github.com/<YOUR_USERNAME>/scopefork.git
-cd scopefork
+git clone https://github.com/MTri1172006/ScopeFork.git
+cd ScopeFork
 pip install -q -r requirements.txt
 python tests/test_core.py
 
 # 1. Synthetic zero-data smoke check (always run first)
 python scripts/run_gates.py --config configs/default.yaml --gate smoke
 
-# 2. Build leak-free RefCOCO / RefCOCO+ / Ref-L4 manifest (strips Phases 1-2 & LoRA COCO IDs)
-python scripts/build_manifest.py --config configs/default.yaml --dataset all --out manifests/confirm_manifest.json
+# 2. Build leak-free RefCOCO dev manifest (auto-downloads COCO annotations + needed JPEGs only)
+python scripts/build_manifest.py --config configs/default.yaml --mode auto_dev --prefer-relational --max-pairs 450 --max-nu 450 --out manifests/dev_refcoco.json
 
 # 3. Run G0 -> G1 -> G2 -> G3 (or shard across Kaggle T4x2)
-python scripts/run_gates.py --config configs/default.yaml --manifest manifests/dev_manifest.json --gate all --dtype float16
-python scripts/run_parallel_t4x2.py --config configs/default.yaml --manifest manifests/dev_manifest.json --gate g2 --num-gpus 2
+python scripts/run_gates.py --config configs/default.yaml --manifest manifests/dev_refcoco.json --gate g0 --dtype float16
+python scripts/run_parallel_t4x2.py --config configs/default.yaml --manifest manifests/dev_refcoco.json --gate g2 --num-gpus 2
 ```
 
 For **Colab L4 (24 GB)**, pass `--dtype bfloat16` (or edit `models.dtype` in `configs/default.yaml`). Always keep each reported table on a single device and dtype.

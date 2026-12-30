@@ -31,6 +31,7 @@ from .utils import (
     assert_crop_identical,
     bbox_to_token_sets,
     blur_boxes_preserving_crop,
+    blur_matched_area_distractor,
     boxes_to_token_indices,
     crop_safe,
     cuda_timer,
@@ -83,8 +84,14 @@ def prepare_views(
 
     gt_img_raw, gt_area = blur_boxes_preserving_crop(rgb, gt_boxes, preserve_box=exp_box, radius=radius)
     if distractor_box is not None:
-        dist_img_raw, dist_area = blur_boxes_preserving_crop(
-            rgb, [distractor_box], preserve_box=exp_box, radius=radius
+        target_area_px = gt_area * float(rgb.width * rgb.height)
+        dist_img_raw, dist_area = blur_matched_area_distractor(
+            rgb,
+            distractor_box=distractor_box,
+            target_area_px=target_area_px,
+            preserve_box=exp_box,
+            gt_boxes=gt_boxes,
+            radius=radius,
         )
     else:
         dist_img_raw, dist_area = rgb.copy(), 0.0
@@ -200,12 +207,11 @@ def run_arm(
             dual_parts = build_dual_CF_parts(views.crop_img, g_img, expr, excl_variant=excl_variant)
             crop_parts = build_crop_R_parts(views.crop_img, expr, excl_variant=excl_variant)
             _, dual_lay, _ = vlm.build_inputs(dual_parts, add_generation_prompt=True)
-            _, crop_lay, _ = vlm.build_inputs(crop_parts, add_generation_prompt=True)
             sched = build_block_all_exact_crop_R_schedule(vlm.num_layers, dual_lay)
             res = vlm.forward_yes_no(
                 dual_parts,
                 bias_schedule=sched,
-                override_post_image_pos_from_layout=(dual_lay, crop_lay),
+                override_post_image_pos_from_parts=crop_parts,
             )
             score = res["margin"]
         elif arm in ("block_E", "lwrs", "block_obj_gt", "block_obj_dist", "excl_diag"):

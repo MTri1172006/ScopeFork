@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
 
@@ -240,6 +240,17 @@ def numpy_causal_attention_ref(
     probs = exp_s / np.sum(exp_s, axis=-1, keepdims=True)
     out = np.matmul(probs, v)
     return out, probs
+
+
+def replace_attention_mask_arg(kwargs: Dict[str, Any], mask_4d: Any) -> Dict[str, Any]:
+    """Return updated kwargs with 4D additive mask (handles tensor and transformers-5.x dict masks)."""
+    new_kwargs = dict(kwargs)
+    existing = new_kwargs.get("attention_mask")
+    if isinstance(existing, dict):
+        new_kwargs["attention_mask"] = {k: mask_4d for k in existing}
+    else:
+        new_kwargs["attention_mask"] = mask_4d
+    return new_kwargs
 
 
 def to_torch_4d_mask(bias_2d: np.ndarray, device: Any, dtype: Any):

@@ -145,23 +145,43 @@ def _delta_summary(
 
 
 def run_smoke(vlm: ScopeForkVLM, cfg: Dict[str, Any], out_dir: Path) -> Dict[str, Any]:
-    """Zero-real-data GPU pre-flight verifying every arm, non-NaN logits, KV-fork, and splice."""
+    """Zero-real-data GPU pre-flight verifying every arm, non-NaN logits, block_all==crop_R, KV-fork, and splice."""
     samples = build_synthetic_smoke_bundle(out_dir / "smoke_imgs")
     log = out_dir / "smoke.jsonl"
+    if log.exists():
+        log.unlink()
     checks: Dict[str, Any] = {}
     for arm in ("crop_U", "crop_R", "dual_CF", "order_swap", "fork", "block_all", "block_E", "splice_dd", "splice_gd", "splice_dg", "splice_gg"):
-        mask = "dist_mask" if arm in ("dual_CF", "order_swap", "block_E") else "orig"
+        mask = "dist_mask" if arm in ("order_swap", "block_E") else "orig"
         r = _score_samples(vlm, samples[:1], arm, mask, cfg, log, resume=False)
         row = r[samples[0].sample_id]
         checks[arm] = {
             "score": row["score"],
+            "raw_m_cU": row["raw"].get("m_cU"),
+            "raw_m_d": row["raw"].get("m_d"),
+            "yn_prob_mass": row["raw"].get("yn_prob_mass", row["raw"].get("yn_prob_mass_d")),
             "latency_ms": row["latency_ms"],
             "forwards": row["forward_count"],
             "deepstack_spliced": row["raw"].get("deepstack_spliced"),
             "finite": math.isfinite(row["score"]),
         }
-    all_ok = all(v["finite"] for v in checks.values())
-    return {"gate": "smoke", "pass": all_ok, "checks": checks}
+
+    block_all_diff = abs(checks["block_all"]["score"] - checks["crop_R"]["score"])
+    fork_cu_diff = abs(checks["fork"]["raw_m_cU"] - checks["crop_U"]["score"])
+    fork_d_diff = abs(checks["fork"]["raw_m_d"] - checks["dual_CF"]["score"])
+    yn_ok = all((v["yn_prob_mass"] or 0.0) >= 0.50 for v in checks.values() if v["yn_prob_mass"] is not None)
+    all_finite = all(v["finite"] for v in checks.values())
+    all_ok = all_finite and yn_ok and block_all_diff < 0.05 and fork_cu_diff < 0.05 and fork_d_diff < 0.05
+    return {
+        "gate": "smoke",
+        "pass": bool(all_ok),
+        "block_all_vs_crop_R_abs_diff": block_all_diff,
+        "fork_m_cU_vs_crop_U_abs_diff": fork_cu_diff,
+        "fork_m_d_vs_dual_CF_abs_diff": fork_d_diff,
+        "yn_mass_ok": bool(yn_ok),
+        "deepstack_spliced": checks["splice_dd"]["deepstack_spliced"],
+        "checks": checks,
+    }
 
 
 def run_g0(vlm: ScopeForkVLM, samples: Sequence[ScopeSample], cfg: Dict[str, Any], out_dir: Path) -> Dict[str, Any]:
