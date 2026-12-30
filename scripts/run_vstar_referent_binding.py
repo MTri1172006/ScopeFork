@@ -126,14 +126,13 @@ def _xywh_to_xyxy_checked(bbox: Sequence[float], img_wh: Tuple[int, int], ctx: s
 
 
 def _nms_boxes(cands: List[Dict[str, Any]], iou_thresh: float = 0.70, max_pool: int = 8) -> List[Dict[str, Any]]:
-    # Sort smaller-to-larger area? Match HARI-AAG simple greedy NMS keeping first-seen/area order
+    # Preserve insertion order (global pass first, then tiles), matching HARI-AAG nms_boxes
     kept: List[Dict[str, Any]] = []
-    for c in sorted(cands, key=lambda d: d["area"]):
-        if any(box_iou(c["box"], k["box"]) >= iou_thresh for k in kept):
-            continue
-        kept.append(c)
-        if len(kept) >= max_pool:
-            break
+    for c in cands:
+        if all(box_iou(c["box"], k["box"]) < iou_thresh for k in kept):
+            kept.append(c)
+            if len(kept) >= max_pool:
+                break
     return kept
 
 
@@ -149,6 +148,17 @@ def _build_overlapping_tiles(img: Image.Image, k: int = 2, overlap: float = 0.15
             y2 = min(float(h), (i + 1 + overlap) * th)
             tiles.append((f"t{i}{j}", img.crop((int(x1), int(y1), int(x2), int(y2))), x1, y1))
     return tiles
+
+
+def _box_cover_gt(cand_xyxy: Sequence[float], gt_xyxy: Sequence[float]) -> float:
+    """Intersection / area(GT) — exact HARI-AAG positive-hit criterion for tiny V*Bench targets."""
+    ix1 = max(float(cand_xyxy[0]), float(gt_xyxy[0]))
+    iy1 = max(float(cand_xyxy[1]), float(gt_xyxy[1]))
+    ix2 = min(float(cand_xyxy[2]), float(gt_xyxy[2]))
+    iy2 = min(float(cand_xyxy[3]), float(gt_xyxy[3]))
+    inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+    g_area = box_area(gt_xyxy)
+    return inter / g_area if g_area > 0.0 else 0.0
 
 
 def _pick_pool_distractor(
@@ -222,7 +232,7 @@ def _render_bbox_check_grid(records: Sequence[Dict[str, Any]], out_path: Path) -
         r_i, c_i = divmod(idx, cols)
         ox, oy = c_i * tw + 2, r_i * th + 18
         sheet.paste(im, (ox, oy))
-        label = f"{kind} {rec['image_id'].split('/')[-1]} | {rec['phrase'][:18]} | iou={rec['max_gt_iou']:.2f}"
+        label = f"{kind} {rec['image_id'].split('/')[-1]} | {rec['phrase'][:14]} | cov={rec.get('max_gt_cover', rec['max_gt_iou']):.2f} iou={rec['max_gt_iou']:.2f}"
         draw_sheet.text((c_i * tw + 4, r_i * th + 3), label, fill=(255, 255, 255))
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -392,8 +402,9 @@ def run_build(args: argparse.Namespace) -> None:
         for ph, pool in pools:
             for c in pool:
                 b = clip_box(c["box"], (w, h))
+                gcov = max(_box_cover_gt(b, g) for g in gt_xyxy)
                 giou = max(box_iou(b, g) for g in gt_xyxy)
-                if giou >= 0.5:
+                if gcov >= 0.5:
                     records.append({
                         "sample_id": f"{s['id']}::b{box_idx}",
                         "image_id": s["id"],
@@ -405,6 +416,7 @@ def run_build(args: argparse.Namespace) -> None:
                         "gt_boxes": [[round(v, 2) for v in g] for g in gt_xyxy],
                         "distractor_box": None,
                         "is_pos": True,
+                        "max_gt_cover": round(float(gcov), 4),
                         "max_gt_iou": round(float(giou), 4),
                         "img_wh": [w, h],
                     })
@@ -425,6 +437,7 @@ def run_build(args: argparse.Namespace) -> None:
                         "gt_boxes": [[round(v, 2) for v in g] for g in gt_xyxy],
                         "distractor_box": [round(v, 2) for v in db],
                         "is_pos": False,
+                        "max_gt_cover": 0.0,
                         "max_gt_iou": 0.0,
                         "img_wh": [w, h],
                     })
@@ -439,9 +452,10 @@ def run_build(args: argparse.Namespace) -> None:
     torch.cuda.empty_cache()
 
     # Mandatory geometric assertions
+    pos_covs = [r["max_gt_cover"] for r in records if r["is_pos"]]
     pos_ious = [r["max_gt_iou"] for r in records if r["is_pos"]]
     neg_ious = [max(box_iou(r["candidate_box"], g) for g in r["gt_boxes"]) for r in records if not r["is_pos"]]
-    assert pos_ious and min(pos_ious) >= 0.5, f"pos_iou_min failed: {min(pos_ious) if pos_ious else None}"
+    assert pos_covs and min(pos_covs) >= 0.5, f"pos_cover_min failed: {min(pos_covs) if pos_covs else None}"
     assert neg_ious and max(neg_ious) == 0.0, f"neg_gt_iou_max failed: {max(neg_ious) if neg_ious else None}"
     for r in records:
         w, h = r["img_wh"]
@@ -461,7 +475,7 @@ def run_build(args: argparse.Namespace) -> None:
     print(
         f"[OK build] Saved {len(records)} boxes to {man_path} | "
         f"pos={n_pos} ({n_imgs_pos} imgs), neg={n_neg} ({n_imgs_neg} imgs) | "
-        f"pos_iou_min={min(pos_ious):.4f}, neg_gt_iou_max={max(neg_ious):.6f}"
+        f"pos_cover_min={min(pos_covs):.4f}, pos_iou_min={min(pos_ious):.4f}, neg_gt_iou_max={max(neg_ious):.6f}"
     )
 
 
