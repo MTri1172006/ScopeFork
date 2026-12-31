@@ -1,8 +1,10 @@
 # `scopefork`: Region-Scoping Diagnostics & View-Scoped Verification for VLMs
 
+> **Project Status (`2026-12-31` — CLOSED):** Both preregistered experimental lines (**`ScopeFork` region-scoping leakage** and **relational `Oracle-ROI` feasibility**) failed their locked Go/No-Go gates cleanly on `Qwen/Qwen3-VL-2B-Instruct`. GPU experiments are formally stopped. See **[TECHNICAL_REPORT.md](./TECHNICAL_REPORT.md)** for the full 4–6 page audit report, verified tables, loader-bug disclosure, and reproducibility ledger.
+
 Standalone, training-free-first research codebase implementing **Spec v1** for diagnosing and mitigating **Dual-View Region-Scoping Leakage** in compact Vision-Language Models (`Qwen3-VL-2B/4B`, `Qwen2.5-VL-7B`, `SmolVLM2-2.2B`, `InternVL3-2B`) on **Kaggle T4×2 (FP16 SDPA)** and **Google Colab L4 (BF16)**.
 
-See [METHOD_SPEC.md](./METHOD_SPEC.md) for the exact mathematical specification and [PREREGISTRATION.md](./PREREGISTRATION.md) for the locked `G0–G3` Go/No-Go gates.
+See [TECHNICAL_REPORT.md](./TECHNICAL_REPORT.md) for final findings, [METHOD_SPEC.md](./METHOD_SPEC.md) for the exact mathematical specification, and [PREREGISTRATION.md](./PREREGISTRATION.md) for the locked `G0–G3` Go/No-Go gates and dated audit corrections.
 
 ---
 
